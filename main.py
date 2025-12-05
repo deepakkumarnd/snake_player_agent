@@ -40,6 +40,7 @@ def root_path():
           summary='Predict the next move',
           description='Accept the current state and predict the next move for the snake')
 def get_move(current_state: SnakeBoard):
+    print(current_state)
     grid = current_state.grid
     action = agent.predict(grid)
     move = action + 1  # front end users 1,2,3,4 as moves

@@ -6,7 +6,7 @@ from torch import nn, optim
 import json
 
 
-class SnakeBoardStates:
+class GameHistory:
     def __init__(self):
         self.states = []
 
@@ -55,9 +55,11 @@ class LayerNormalization(nn.Module):
 
 
 class SnakePlayerModel(nn.Module):
+    GRID_SIZE = 4
+
     def __init__(self):
         super().__init__()
-        input_layer = nn.Linear(64, 512)
+        input_layer = nn.Linear(self.GRID_SIZE ** 2, 512)
         hidden_layer = nn.Linear(512, 512)
         output_layer = nn.Linear(512, 4)
         self.network = nn.Sequential(
@@ -74,26 +76,32 @@ class SnakePlayerModel(nn.Module):
 
 
 class Agent:
+    LEARNING_RATE = 0.1
+    BATCH_SIZE = 16
+    GAMMA = 0.9
+    EPSILON = 1.0
+    EPSILON_DECAY_RATE = 0.01
+
     def __init__(self):
         print("Agent initialized")
-        self.batch_size = 16
+        self.batch_size = self.BATCH_SIZE
         self.model = SnakePlayerModel()
         self.model.eval()
         self.policy_model = SnakePlayerModel()
         self.policy_model.train()
-        self.history = SnakeBoardStates()
-        self.gamma = 0.9
+        self.history = GameHistory()
+        self.gamma = self.GAMMA
         self.loss_f = nn.MSELoss()
-        self.optimizer = optim.Adam(self.policy_model.parameters(), lr=0.1)
+        self.optimizer = optim.Adam(self.policy_model.parameters(), lr=self.LEARNING_RATE)
         self.games = 0
-        self.loss_avg = None
-        self.epsilon = 1.0
-        self.min_epsilon = 0.1
-        self.epsilon_decay = 0.01
         self.moves = 0
+        self.loss_avg = None
+        self.epsilon = self.EPSILON
+        self.min_epsilon = 0.2
+        self.epsilon_decay = self.EPSILON_DECAY_RATE
 
         if os.path.isfile("snake.pt"):
-            print("Loading model")
+            print("Loading existing model")
             checkpoint = torch.load("snake.pt")
             self.policy_model.load_state_dict(checkpoint["model_state_dict"])
             self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
@@ -108,7 +116,7 @@ class Agent:
             print("Exploring")
             action = random.randint(0, 3)
         else:
-            print("Predicting")
+            print("Exploiting")
             x = self._grid_to_vector(grid)
             output = self.model(x).squeeze(1)
             action = torch.argmax(output).item()
