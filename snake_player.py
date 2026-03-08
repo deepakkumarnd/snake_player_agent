@@ -1,43 +1,49 @@
 import os.path
 import random
+import collections
 import numpy as np
 import torch
 from torch import nn, optim
 import json
 
 
-class GameHistory:
-    def __init__(self):
-        self.states = []
+class ReplayBuffer:
+    BUFFER_FILE = "replay_buffer.jsonl"
+
+    def __init__(self, capacity=50_000):
+        self.buffer = collections.deque(maxlen=capacity)
 
     def add(self, state, action, reward, next_state, game_over):
-        self.states.append((state, action, reward, next_state, game_over))
+        self.buffer.append((state, action, reward, next_state, game_over))
 
-    def sample(self, sample_size: int):
-        return random.sample(self.states, sample_size)
+    def sample(self, batch_size: int):
+        return random.sample(self.buffer, batch_size)
 
-    def clear(self):
-        self.states = []
+    def save_to_disk(self):
+        with open(self.BUFFER_FILE, "w") as f:
+            for (state, action, reward, next_state, done) in self.buffer:
+                obj = {
+                    "state": state.numpy().tolist(),
+                    "action": action,
+                    "reward": reward,
+                    "next_state": next_state.numpy().tolist(),
+                    "done": done
+                }
+                f.write(json.dumps(obj) + "\n")
 
-    def write_to_disk(self):
-        lines = []
-
-        for (state, action, reward, next_state, done) in self.states:
-            obj = {
-                "state": state.numpy().tolist(),
-                "action": action,
-                "reward": reward,
-                "next_state": next_state.numpy().tolist(),
-                "done": done
-            }
-
-            lines.append(json.dumps(obj) + "\n")
-
-        with open("history.txt", "a+") as f:
-            f.writelines(lines)
+    def load_from_disk(self):
+        if not os.path.isfile(self.BUFFER_FILE):
+            return
+        with open(self.BUFFER_FILE, "r") as f:
+            for line in f:
+                obj = json.loads(line)
+                state = torch.tensor(obj["state"]).float().unsqueeze(0)
+                next_state = torch.tensor(obj["next_state"]).float().unsqueeze(0)
+                self.add(state, obj["action"], obj["reward"], next_state, obj["done"])
+        print(f"Loaded {len(self.buffer)} experiences from disk")
 
     def __len__(self):
-        return len(self.states)
+        return len(self.buffer)
 
 
 class LayerNormalization(nn.Module):
@@ -49,24 +55,27 @@ class LayerNormalization(nn.Module):
 
     def forward(self, x):
         mean = x.mean(dim=-1, keepdim=True)
-        var = x.var(dim=1, keepdim=True)
+        var = x.var(dim=-1, keepdim=True)
         x_norm = (x - mean) / torch.sqrt(var + self.eps)
         return self.scale * x_norm + self.shift
 
 
 class SnakePlayerModel(nn.Module):
-    GRID_SIZE = 4
+    GRID_SIZE = 8
 
     def __init__(self):
         super().__init__()
-        input_layer = nn.Linear(self.GRID_SIZE ** 2, 512)
-        hidden_layer = nn.Linear(512, 512)
-        output_layer = nn.Linear(512, 4)
+        self.dim_in = self.GRID_SIZE ** 2
+        self.dim_hidden = 4 * self.dim_in
+        self.dim_out = 4
+        input_layer = nn.Linear(self.dim_in, self.dim_hidden)
+        hidden_layer = nn.Linear(self.dim_hidden, self.dim_hidden)
+        output_layer = nn.Linear(self.dim_hidden, self.dim_out)
         self.network = nn.Sequential(
             input_layer,
             nn.ReLU(),
             hidden_layer,
-            LayerNormalization(512),
+            LayerNormalization(self.dim_hidden),
             nn.ReLU(),
             output_layer
         )
@@ -76,101 +85,113 @@ class SnakePlayerModel(nn.Module):
 
 
 class Agent:
-    LEARNING_RATE = 0.1
-    BATCH_SIZE = 16
+    LEARNING_RATE = 0.001
+    BATCH_SIZE = 64
     GAMMA = 0.9
-    EPSILON = 1.0
-    EPSILON_DECAY_RATE = 0.01
+    EPSILON_START = 1.0
+    EPSILON_MIN = 0.05
+    EPSILON_DECAY_EPISODES = 500  # linear decay to EPSILON_MIN over this many episodes
+    TARGET_UPDATE_FREQ = 1000     # sync target network every N training steps
+    WARMUP_STEPS = 1000           # don't train until buffer has this many experiences
 
     def __init__(self):
         print("Agent initialized")
         self.batch_size = self.BATCH_SIZE
-        self.model = SnakePlayerModel()
-        self.model.eval()
         self.policy_model = SnakePlayerModel()
         self.policy_model.train()
-        self.history = GameHistory()
+        self.target_model = SnakePlayerModel()
+        self.target_model.load_state_dict(self.policy_model.state_dict())
+        self.target_model.eval()
+        self.replay_buffer = ReplayBuffer(capacity=50_000)
+        self.replay_buffer.load_from_disk()
         self.gamma = self.GAMMA
         self.loss_f = nn.MSELoss()
         self.optimizer = optim.Adam(self.policy_model.parameters(), lr=self.LEARNING_RATE)
         self.games = 0
         self.moves = 0
+        self.train_steps = 0
         self.loss_avg = None
-        self.epsilon = self.EPSILON
-        self.min_epsilon = 0.2
-        self.epsilon_decay = self.EPSILON_DECAY_RATE
+        self.epsilon = self.EPSILON_START
+        self._epsilon_step = (self.EPSILON_START - self.EPSILON_MIN) / self.EPSILON_DECAY_EPISODES
 
         if os.path.isfile("snake.pt"):
             print("Loading existing model")
             checkpoint = torch.load("snake.pt")
             self.policy_model.load_state_dict(checkpoint["model_state_dict"])
+            self.target_model.load_state_dict(checkpoint["model_state_dict"])
             self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
             self.games = checkpoint.get("games", 0)
             self.moves = checkpoint.get("moves", 0)
-            self.loss_avg = checkpoint.get("loss_avg", 100000.0)
+            self.train_steps = checkpoint.get("train_steps", 0)
+            self.loss_avg = checkpoint.get("loss_avg", None)
+            self.epsilon = checkpoint.get("epsilon", self.EPSILON_START)
 
     def predict(self, grid) -> int:
-        explore = random.random()
-
-        if explore < self.epsilon:
+        if random.random() < self.epsilon:
             print("Exploring")
-            action = random.randint(0, 3)
-        else:
-            print("Exploiting")
-            x = self._grid_to_vector(grid)
-            output = self.model(x).squeeze(1)
-            action = torch.argmax(output).item()
+            return random.randint(0, 3)
 
-        self.epsilon = max(self.min_epsilon, self.epsilon * (1 - self.epsilon_decay))
-        return action
+        print("Exploiting")
+        x = self._grid_to_vector(grid)
+        with torch.no_grad():
+            self.policy_model.eval()
+            output = self.policy_model(x).squeeze(0)
+            self.policy_model.train()
+        return torch.argmax(output).item()
 
     def feedback(self, grid, action, reward, next_grid, game_over):
-        print("Move =", action, "Reward =", reward, "Game over=", game_over)
+        print("Move =", action, "Reward =", reward, "Game over =", game_over)
         current_state = self._grid_to_vector(grid)
         next_state = self._grid_to_vector(next_grid)
-        self.history.add(current_state, action, reward, next_state, game_over)
-        self.moves = self.moves + 1
+        self.replay_buffer.add(current_state, action, reward, next_state, game_over)
+        self.moves += 1
 
         if game_over:
-            self.games = self.games + 1
+            self.games += 1
+            # decay epsilon once per episode, linearly
+            self.epsilon = max(self.EPSILON_MIN, self.epsilon - self._epsilon_step)
+            self.replay_buffer.save_to_disk()
+            self._save_checkpoint()
 
-        if len(self.history) > 1000:
-            print("Writing history to disk")
-            self.history.write_to_disk()
-            self.history.clear()
-        elif (len(self.history) % self.batch_size) == 0:
-            print("Start training history len=", len(self.history))
+        if len(self.replay_buffer) >= self.WARMUP_STEPS:
             self.train()
 
     def train(self):
-        losses = []
-        for _ in range(1000):
-            states, actions, rewards, next_states, game_over = zip(*self.history.sample(self.batch_size))
-            states = torch.cat(states)
-            next_states = torch.cat(next_states)
-            dones = (torch.tensor(game_over) * 1).unsqueeze(1)
-            outputs = self.policy_model(states)
-            # predicted Q values for the actions
-            q_values = torch.gather(outputs, dim=1, index=torch.tensor(actions).unsqueeze(1))
-            # predicted Q values for the next_states
-            values, _indices = self.policy_model(next_states).max(dim=1)
-            max_q_values = values.unsqueeze(1)
-            fut_q_values = torch.tensor(rewards).unsqueeze(1) + self.gamma * max_q_values * (1 - dones)
-            loss = self.loss_f(q_values.squeeze(1), fut_q_values.squeeze(1))
-            losses.append(loss.item())
-            loss.backward()
-            self.optimizer.step()
+        states, actions, rewards, next_states, game_over = zip(*self.replay_buffer.sample(self.batch_size))
+        states = torch.cat(states)
+        next_states = torch.cat(next_states)
+        dones = torch.tensor(game_over, dtype=torch.float32).unsqueeze(1)
 
-        self.loss_avg = sum(losses) / len(losses)
-        self.model.load_state_dict(self.policy_model.state_dict())
-        print("Saving model")
+        outputs = self.policy_model(states)
+        q_values = torch.gather(outputs, dim=1, index=torch.tensor(actions).unsqueeze(1))
+
+        with torch.no_grad():
+            max_q_values = self.target_model(next_states).max(dim=1)[0].unsqueeze(1)
+
+        target_q_values = torch.tensor(rewards, dtype=torch.float32).unsqueeze(1) + self.gamma * max_q_values * (1 - dones)
+        loss = self.loss_f(q_values, target_q_values)
+        self.optimizer.zero_grad()
+        loss.backward()
+        self.optimizer.step()
+
+        self.train_steps += 1
+        self.loss_avg = loss.item()
+
+        if self.train_steps % self.TARGET_UPDATE_FREQ == 0:
+            self.target_model.load_state_dict(self.policy_model.state_dict())
+            print(f"Target network synced at step {self.train_steps}")
+
+    def _save_checkpoint(self):
         torch.save({
             "games": self.games,
             "moves": self.moves,
+            "train_steps": self.train_steps,
             "loss_avg": self.loss_avg,
-            "model_state_dict": self.model.state_dict(),
+            "epsilon": self.epsilon,
+            "model_state_dict": self.policy_model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict()
         }, 'snake.pt')
+        print(f"Checkpoint saved — games={self.games} epsilon={self.epsilon:.4f} loss={self.loss_avg}")
 
     def _grid_to_vector(self, grid):
         flat_array = np.array(grid).flatten()
