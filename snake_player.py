@@ -1,83 +1,90 @@
-import os.path
+import os
 import random
-import collections
+import shutil
+import threading
+
 import numpy as np
 import torch
 from torch import nn, optim
-import json
+
+from snake_env import NUM_ACTIONS, STATE_DIM, compute_reward, encode_state
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CHECKPOINT_VERSION = 2
+
+
+def checkpoint_path(rows, cols):
+    return os.path.join(BASE_DIR, f"snake_{rows}x{cols}.pt")
+
+
+def buffer_path(rows, cols):
+    return os.path.join(BASE_DIR, f"replay_buffer_{rows}x{cols}.npz")
 
 
 class ReplayBuffer:
-    BUFFER_FILE = "replay_buffer.jsonl"
+    """Ring buffer of pre-encoded transitions stored in numpy arrays."""
 
-    def __init__(self, capacity=50_000):
-        self.buffer = collections.deque(maxlen=capacity)
+    def __init__(self, capacity=50_000, state_dim=STATE_DIM):
+        self.capacity = capacity
+        self.states = np.zeros((capacity, state_dim), dtype=np.float32)
+        self.next_states = np.zeros((capacity, state_dim), dtype=np.float32)
+        self.actions = np.zeros(capacity, dtype=np.int64)
+        self.rewards = np.zeros(capacity, dtype=np.float32)
+        self.dones = np.zeros(capacity, dtype=np.float32)
+        self.pos = 0
+        self.size = 0
 
-    def add(self, state, action, reward, next_state, game_over):
-        self.buffer.append((state, action, reward, next_state, game_over))
+    def add(self, state, action, reward, next_state, done):
+        i = self.pos
+        self.states[i], self.actions[i], self.rewards[i] = state, action, reward
+        self.next_states[i], self.dones[i] = next_state, float(done)
+        self.pos = (self.pos + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
 
-    def sample(self, batch_size: int):
-        return random.sample(self.buffer, batch_size)
+    def sample(self, batch_size):
+        idx = np.random.randint(0, self.size, size=batch_size)
+        return (
+            torch.from_numpy(self.states[idx]),
+            torch.from_numpy(self.actions[idx]),
+            torch.from_numpy(self.rewards[idx]),
+            torch.from_numpy(self.next_states[idx]),
+            torch.from_numpy(self.dones[idx]),
+        )
 
-    def save_to_disk(self):
-        with open(self.BUFFER_FILE, "w") as f:
-            for (state, action, reward, next_state, done) in self.buffer:
-                obj = {
-                    "state": state.numpy().tolist(),
-                    "action": action,
-                    "reward": reward,
-                    "next_state": next_state.numpy().tolist(),
-                    "done": done
-                }
-                f.write(json.dumps(obj) + "\n")
+    def save(self, path):
+        n = self.size
+        order = (np.arange(n) + (self.pos if n == self.capacity else 0)) % self.capacity
+        np.savez_compressed(
+            path, states=self.states[order], actions=self.actions[order],
+            rewards=self.rewards[order], next_states=self.next_states[order],
+            dones=self.dones[order],
+        )
 
-    def load_from_disk(self):
-        if not os.path.isfile(self.BUFFER_FILE):
+    def load(self, path):
+        if not os.path.isfile(path):
             return
-        with open(self.BUFFER_FILE, "r") as f:
-            for line in f:
-                obj = json.loads(line)
-                state = torch.tensor(obj["state"]).float().unsqueeze(0)
-                next_state = torch.tensor(obj["next_state"]).float().unsqueeze(0)
-                self.add(state, obj["action"], obj["reward"], next_state, obj["done"])
-        print(f"Loaded {len(self.buffer)} experiences from disk")
+        data = np.load(path)
+        if data["states"].shape[1] != self.states.shape[1]:
+            print("Replay buffer on disk has a different state format, ignoring it")
+            return
+        for s, a, r, ns, d in zip(data["states"], data["actions"], data["rewards"],
+                                  data["next_states"], data["dones"]):
+            self.add(s, a, r, ns, d)
+        print(f"Loaded {self.size} experiences from disk")
 
     def __len__(self):
-        return len(self.buffer)
-
-
-class LayerNormalization(nn.Module):
-    def __init__(self, emb_dim):
-        super().__init__()
-        self.eps = 5e-5
-        self.scale = nn.Parameter(torch.ones(emb_dim))
-        self.shift = nn.Parameter(torch.zeros(emb_dim))
-
-    def forward(self, x):
-        mean = x.mean(dim=-1, keepdim=True)
-        var = x.var(dim=-1, keepdim=True)
-        x_norm = (x - mean) / torch.sqrt(var + self.eps)
-        return self.scale * x_norm + self.shift
+        return self.size
 
 
 class SnakePlayerModel(nn.Module):
-    GRID_SIZE = 8
-
-    def __init__(self):
+    def __init__(self, dim_in=STATE_DIM, dim_hidden=128, dim_out=NUM_ACTIONS):
         super().__init__()
-        self.dim_in = self.GRID_SIZE ** 2
-        self.dim_hidden = 4 * self.dim_in
-        self.dim_out = 4
-        input_layer = nn.Linear(self.dim_in, self.dim_hidden)
-        hidden_layer = nn.Linear(self.dim_hidden, self.dim_hidden)
-        output_layer = nn.Linear(self.dim_hidden, self.dim_out)
         self.network = nn.Sequential(
-            input_layer,
+            nn.Linear(dim_in, dim_hidden),
             nn.ReLU(),
-            hidden_layer,
-            LayerNormalization(self.dim_hidden),
+            nn.Linear(dim_hidden, dim_hidden),
             nn.ReLU(),
-            output_layer
+            nn.Linear(dim_hidden, dim_out),
         )
 
     def forward(self, x):
@@ -85,114 +92,153 @@ class SnakePlayerModel(nn.Module):
 
 
 class Agent:
-    LEARNING_RATE = 0.001
-    BATCH_SIZE = 64
-    GAMMA = 0.9
-    EPSILON_START = 1.0
-    EPSILON_MIN = 0.05
-    EPSILON_DECAY_EPISODES = 500  # linear decay to EPSILON_MIN over this many episodes
-    TARGET_UPDATE_FREQ = 1000     # sync target network every N training steps
-    WARMUP_STEPS = 1000           # don't train until buffer has this many experiences
+    """Double DQN agent. Works on raw grids; encoding and reward live in snake_env."""
 
-    def __init__(self):
-        print("Agent initialized")
-        self.batch_size = self.BATCH_SIZE
+    LEARNING_RATE = 5e-4
+    BATCH_SIZE = 64
+    GAMMA = 0.95
+    EPSILON_START = 1.0
+    EPSILON_MIN = 0.01
+    EPSILON_DECAY_EPISODES = 500  # linear decay to EPSILON_MIN over this many games
+    TARGET_UPDATE_FREQ = 500      # sync target network every N training steps
+    WARMUP_STEPS = 1000           # don't train until buffer has this many experiences
+    GRAD_CLIP = 10.0
+    SAVE_EVERY_GAMES = 20         # persist checkpoint + buffer every N games (online)
+
+    def __init__(self, rows=8, cols=8, training=True, load=True, epsilon_decay_episodes=None):
+        self.rows, self.cols = rows, cols
+        self.checkpoint_file = checkpoint_path(rows, cols)
+        self.buffer_file = buffer_path(rows, cols)
+        self.training = training
+        self.lock = threading.Lock()  # FastAPI runs sync endpoints in a threadpool
         self.policy_model = SnakePlayerModel()
-        self.policy_model.train()
         self.target_model = SnakePlayerModel()
         self.target_model.load_state_dict(self.policy_model.state_dict())
         self.target_model.eval()
-        self.replay_buffer = ReplayBuffer(capacity=50_000)
-        self.replay_buffer.load_from_disk()
-        self.gamma = self.GAMMA
-        self.loss_f = nn.MSELoss()
         self.optimizer = optim.Adam(self.policy_model.parameters(), lr=self.LEARNING_RATE)
+        self.loss_f = nn.SmoothL1Loss()  # Huber: robust to the +-10 reward spikes
+        self.replay_buffer = ReplayBuffer(capacity=50_000)
+
         self.games = 0
         self.moves = 0
         self.train_steps = 0
         self.loss_avg = None
         self.epsilon = self.EPSILON_START
-        self._epsilon_step = (self.EPSILON_START - self.EPSILON_MIN) / self.EPSILON_DECAY_EPISODES
+        decay_episodes = epsilon_decay_episodes or self.EPSILON_DECAY_EPISODES
+        self._epsilon_step = (self.EPSILON_START - self.EPSILON_MIN) / decay_episodes
 
-        if os.path.isfile("snake.pt"):
-            print("Loading existing model")
-            checkpoint = torch.load("snake.pt")
-            self.policy_model.load_state_dict(checkpoint["model_state_dict"])
-            self.target_model.load_state_dict(checkpoint["model_state_dict"])
-            self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-            self.games = checkpoint.get("games", 0)
-            self.moves = checkpoint.get("moves", 0)
-            self.train_steps = checkpoint.get("train_steps", 0)
-            self.loss_avg = checkpoint.get("loss_avg", None)
-            self.epsilon = checkpoint.get("epsilon", self.EPSILON_START)
+        if load:
+            self._load_checkpoint()
+            if training:
+                self.replay_buffer.load(self.buffer_file)
+        if not training:
+            self.epsilon = 0.0
+        print(f"Agent initialized ({rows}x{cols}, training={training}, games={self.games}, epsilon={self.epsilon:.3f})")
+
+    # ---- acting -------------------------------------------------------------
+
+    def check_grid(self, grid):
+        """Raise ValueError if the grid doesn't match the board size this agent was built for."""
+        if len(grid) != self.rows or any(len(row) != self.cols for row in grid):
+            got = f"{len(grid)}x{len(grid[0]) if grid else 0}"
+            raise ValueError(f"grid is {got}, agent expects {self.rows}x{self.cols}")
 
     def predict(self, grid) -> int:
+        return self.act(encode_state(grid))
+
+    def act(self, state: np.ndarray) -> int:
         if random.random() < self.epsilon:
-            print("Exploring")
-            return random.randint(0, 3)
+            return random.randrange(NUM_ACTIONS)
+        with self.lock, torch.no_grad():
+            q = self.policy_model(torch.from_numpy(state).unsqueeze(0))
+        return int(q.argmax(dim=1).item())
 
-        print("Exploiting")
-        x = self._grid_to_vector(grid)
-        with torch.no_grad():
-            self.policy_model.eval()
-            output = self.policy_model(x).squeeze(0)
-            self.policy_model.train()
-        return torch.argmax(output).item()
+    # ---- learning -----------------------------------------------------------
 
-    def feedback(self, grid, action, reward, next_grid, game_over):
-        print("Move =", action, "Reward =", reward, "Game over =", game_over)
-        current_state = self._grid_to_vector(grid)
-        next_state = self._grid_to_vector(next_grid)
-        self.replay_buffer.add(current_state, action, reward, next_state, game_over)
-        self.moves += 1
+    def feedback(self, grid, action, next_grid, game_over):
+        """Online entry point (from the Rails frontend). Returns the reward used."""
+        reward = compute_reward(grid, next_grid, game_over)
+        self.remember(encode_state(grid), action, reward, encode_state(next_grid), game_over)
+        if game_over and self.training and self.games % self.SAVE_EVERY_GAMES == 0:
+            self.save()
+        return reward
 
+    def remember(self, state, action, reward, next_state, game_over):
+        if not self.training:
+            return
+        with self.lock:
+            self.replay_buffer.add(state, action, reward, next_state, game_over)
+            self.moves += 1
+            if len(self.replay_buffer) >= self.WARMUP_STEPS:
+                self._train_step()
         if game_over:
-            self.games += 1
-            # decay epsilon once per episode, linearly
-            self.epsilon = max(self.EPSILON_MIN, self.epsilon - self._epsilon_step)
-            self.replay_buffer.save_to_disk()
-            self._save_checkpoint()
+            self.end_episode()
 
-        if len(self.replay_buffer) >= self.WARMUP_STEPS:
-            self.train()
+    def end_episode(self):
+        self.games += 1
+        self.epsilon = max(self.EPSILON_MIN, self.epsilon - self._epsilon_step)
 
-    def train(self):
-        states, actions, rewards, next_states, game_over = zip(*self.replay_buffer.sample(self.batch_size))
-        states = torch.cat(states)
-        next_states = torch.cat(next_states)
-        dones = torch.tensor(game_over, dtype=torch.float32).unsqueeze(1)
+    def _train_step(self):
+        states, actions, rewards, next_states, dones = self.replay_buffer.sample(self.BATCH_SIZE)
 
-        outputs = self.policy_model(states)
-        q_values = torch.gather(outputs, dim=1, index=torch.tensor(actions).unsqueeze(1))
-
+        q_values = self.policy_model(states).gather(1, actions.unsqueeze(1)).squeeze(1)
         with torch.no_grad():
-            max_q_values = self.target_model(next_states).max(dim=1)[0].unsqueeze(1)
+            # Double DQN: policy net picks the action, target net evaluates it.
+            next_actions = self.policy_model(next_states).argmax(dim=1, keepdim=True)
+            next_q = self.target_model(next_states).gather(1, next_actions).squeeze(1)
+            targets = rewards + self.GAMMA * next_q * (1.0 - dones)
 
-        target_q_values = torch.tensor(rewards, dtype=torch.float32).unsqueeze(1) + self.gamma * max_q_values * (1 - dones)
-        loss = self.loss_f(q_values, target_q_values)
+        loss = self.loss_f(q_values, targets)
         self.optimizer.zero_grad()
         loss.backward()
+        nn.utils.clip_grad_norm_(self.policy_model.parameters(), self.GRAD_CLIP)
         self.optimizer.step()
 
         self.train_steps += 1
-        self.loss_avg = loss.item()
+        value = loss.item()
+        self.loss_avg = value if self.loss_avg is None else 0.99 * self.loss_avg + 0.01 * value
 
         if self.train_steps % self.TARGET_UPDATE_FREQ == 0:
             self.target_model.load_state_dict(self.policy_model.state_dict())
-            print(f"Target network synced at step {self.train_steps}")
 
-    def _save_checkpoint(self):
-        torch.save({
-            "games": self.games,
-            "moves": self.moves,
-            "train_steps": self.train_steps,
-            "loss_avg": self.loss_avg,
-            "epsilon": self.epsilon,
-            "model_state_dict": self.policy_model.state_dict(),
-            "optimizer_state_dict": self.optimizer.state_dict()
-        }, 'snake.pt')
-        print(f"Checkpoint saved — games={self.games} epsilon={self.epsilon:.4f} loss={self.loss_avg}")
+    # ---- persistence --------------------------------------------------------
 
-    def _grid_to_vector(self, grid):
-        flat_array = np.array(grid).flatten()
-        return torch.tensor(flat_array).float().unsqueeze(dim=0)
+    def save(self, save_buffer=True):
+        with self.lock:
+            torch.save({
+                "version": CHECKPOINT_VERSION,
+                "state_dim": STATE_DIM,
+                "rows": self.rows,
+                "cols": self.cols,
+                "games": self.games,
+                "moves": self.moves,
+                "train_steps": self.train_steps,
+                "loss_avg": self.loss_avg,
+                "epsilon": self.epsilon,
+                "model_state_dict": self.policy_model.state_dict(),
+                "optimizer_state_dict": self.optimizer.state_dict(),
+            }, self.checkpoint_file)
+            if save_buffer:
+                self.replay_buffer.save(self.buffer_file)
+        print(f"Checkpoint saved to {os.path.basename(self.checkpoint_file)}: games={self.games} epsilon={self.epsilon:.3f} loss={self.loss_avg}")
+
+    def _load_checkpoint(self):
+        path = self.checkpoint_file
+        if not os.path.isfile(path):
+            print(f"No checkpoint {os.path.basename(path)}; starting with an untrained model")
+            return
+        checkpoint = torch.load(path)
+        if checkpoint.get("version") != CHECKPOINT_VERSION or checkpoint.get("state_dim") != STATE_DIM:
+            backup = path + ".old"
+            shutil.move(path, backup)
+            print(f"Incompatible checkpoint moved to {backup}; starting fresh")
+            return
+        self.policy_model.load_state_dict(checkpoint["model_state_dict"])
+        self.target_model.load_state_dict(checkpoint["model_state_dict"])
+        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        self.games = checkpoint.get("games", 0)
+        self.moves = checkpoint.get("moves", 0)
+        self.train_steps = checkpoint.get("train_steps", 0)
+        self.loss_avg = checkpoint.get("loss_avg")
+        self.epsilon = checkpoint.get("epsilon", self.EPSILON_START)
+        print(f"Loaded {os.path.basename(path)}")
