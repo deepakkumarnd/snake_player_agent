@@ -1,1 +1,5 @@
 .idea
+.venv/
+__pycache__/
+replay_buffer.*
+snake.pt.old
